@@ -1,5 +1,6 @@
 """
-Autoresearch pretraining script. Single-GPU, single-file.
+Autoresearch pretraining script. Single-file trainer with CUDA fast path.
+Uses all visible compatible GPUs when available, otherwise falls back to CPU.
 Cherry-picked and simplified from nanochat.
 Usage: uv run train.py
 """
@@ -11,19 +12,167 @@ os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
 import gc
 import math
 import time
+import warnings
+from contextlib import nullcontext
 from dataclasses import dataclass, asdict
 
+import prepare
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from kernels import get_kernel
-cap = torch.cuda.get_device_capability()
-# varunneal's FA3 is Hopper only, use kernels-community on non-Hopper GPUs
-repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/flash-attn3"
-fa3 = get_kernel(repo).flash_attn_interface
+fa3 = None
 
 from prepare import MAX_SEQ_LEN, TIME_BUDGET, Tokenizer, make_dataloader, evaluate_bpb
+
+
+EMBED_DTYPE = torch.bfloat16
+_attn_mask_cache = {}
+
+
+def _format_sm(capability):
+    return f"sm_{capability[0]}{capability[1]}"
+
+
+def _supports_capability(capability, supported_arches):
+    tag = _format_sm(capability)
+    return any(arch.startswith(tag) for arch in supported_arches)
+
+
+def _format_device_info(device_infos):
+    return ", ".join(
+        f"GPU{idx} {name} ({_format_sm(capability)})"
+        for idx, name, capability in device_infos
+    )
+
+
+def _select_runtime_device():
+    if not torch.cuda.is_available():
+        print("No CUDA device is available. Falling back to CPU.")
+        return torch.device("cpu"), []
+
+    supported_arches = tuple(torch.cuda.get_arch_list())
+    device_infos = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for idx in range(torch.cuda.device_count()):
+            capability = torch.cuda.get_device_capability(idx)
+            name = torch.cuda.get_device_name(idx)
+            device_infos.append((idx, name, capability))
+
+    compatible = [
+        info for info in device_infos
+        if _supports_capability(info[2], supported_arches)
+    ]
+    if compatible:
+        return torch.device(f"cuda:{compatible[0][0]}"), compatible
+
+    supported = " ".join(supported_arches)
+    print(
+        "Installed PyTorch does not support any visible CUDA device. "
+        f"Found: {_format_device_info(device_infos)}. PyTorch supports: {supported}. "
+        "Falling back to CPU."
+    )
+    return torch.device("cpu"), []
+
+
+def _configure_flash_attention(capabilities):
+    # varunneal's FA3 is Hopper only, so mixed/non-Hopper setups use kernels-community.
+    repo = "varunneal/flash-attention-3" if all(cap == (9, 0) for cap in capabilities) else "kernels-community/flash-attn3"
+    return get_kernel(repo).flash_attn_interface
+
+
+def _get_attention_mask(seq_len, window_size, device, dtype):
+    left_window = window_size[0]
+    if left_window < 0 or left_window >= seq_len:
+        return None
+    key = (seq_len, left_window, device.type, device.index, dtype)
+    mask = _attn_mask_cache.get(key)
+    if mask is None:
+        query_pos = torch.arange(seq_len, device=device)
+        key_pos = torch.arange(seq_len, device=device)
+        distance = query_pos[:, None] - key_pos[None, :]
+        allowed = (distance >= 0) & (distance < left_window)
+        mask = torch.zeros((seq_len, seq_len), dtype=dtype, device=device)
+        mask.masked_fill_(~allowed, float("-inf"))
+        _attn_mask_cache[key] = mask
+    return mask
+
+
+def _synchronize_cuda(device_indices):
+    for idx in device_indices:
+        torch.cuda.synchronize(idx)
+
+
+def _make_runtime_dataloader(tokenizer, batch_size, seq_len, split, device, buffer_size=1000):
+    if device.type == "cuda":
+        return make_dataloader(tokenizer, batch_size, seq_len, split, buffer_size)
+
+    assert split in ["train", "val"]
+    row_capacity = seq_len + 1
+    batches = prepare._document_batches(split)
+    bos_token = tokenizer.get_bos_token_id()
+    doc_buffer = []
+    epoch = 1
+    row_buffer = torch.empty((batch_size, row_capacity), dtype=torch.long, device=device)
+
+    def refill_buffer():
+        nonlocal epoch
+        doc_batch, epoch = next(batches)
+        token_lists = tokenizer.encode(doc_batch, prepend=bos_token)
+        doc_buffer.extend(token_lists)
+
+    while True:
+        for row_idx in range(batch_size):
+            pos = 0
+            while pos < row_capacity:
+                while len(doc_buffer) < buffer_size:
+                    refill_buffer()
+
+                remaining = row_capacity - pos
+                best_idx = -1
+                best_len = 0
+                for i, doc in enumerate(doc_buffer):
+                    doc_len = len(doc)
+                    if doc_len <= remaining and doc_len > best_len:
+                        best_idx = i
+                        best_len = doc_len
+
+                if best_idx >= 0:
+                    doc = doc_buffer.pop(best_idx)
+                    row_buffer[row_idx, pos:pos + len(doc)] = torch.tensor(doc, dtype=torch.long, device=device)
+                    pos += len(doc)
+                else:
+                    shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
+                    doc = doc_buffer.pop(shortest_idx)
+                    row_buffer[row_idx, pos:pos + remaining] = torch.tensor(
+                        doc[:remaining], dtype=torch.long, device=device
+                    )
+                    pos += remaining
+
+        yield row_buffer[:, :-1], row_buffer[:, 1:], epoch
+
+
+@torch.no_grad()
+def _evaluate_runtime_bpb(model, tokenizer, batch_size, device):
+    if device.type == "cuda":
+        return evaluate_bpb(model, tokenizer, batch_size)
+
+    token_bytes = prepare.get_token_bytes(device=device)
+    val_loader = _make_runtime_dataloader(tokenizer, batch_size, MAX_SEQ_LEN, "val", device)
+    steps = prepare.EVAL_TOKENS // (batch_size * MAX_SEQ_LEN)
+    total_nats = 0.0
+    total_bytes = 0
+    for _ in range(steps):
+        x, y, _ = next(val_loader)
+        loss_flat = model(x, y, reduction='none').view(-1)
+        y_flat = y.view(-1)
+        nbytes = token_bytes[y_flat]
+        mask = nbytes > 0
+        total_nats += (loss_flat * mask).sum().item()
+        total_bytes += nbytes.sum().item()
+    return total_nats / (math.log(2) * total_bytes)
 
 # ---------------------------------------------------------------------------
 # GPT Model
@@ -90,8 +239,25 @@ class CausalSelfAttention(nn.Module):
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         q, k = norm(q), norm(k)
 
-        y = fa3.flash_attn_func(q, k, v, causal=True, window_size=window_size)
-        y = y.contiguous().view(B, T, -1)
+        if fa3 is not None:
+            y = fa3.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+            y = y.contiguous().view(B, T, -1)
+        else:
+            if self.n_kv_head != self.n_head:
+                repeat_factor = self.n_head // self.n_kv_head
+                k = k.repeat_interleave(repeat_factor, dim=2)
+                v = v.repeat_interleave(repeat_factor, dim=2)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+            attn_mask = _get_attention_mask(T, window_size, q.device, q.dtype)
+            y = F.scaled_dot_product_attention(
+                q, k, v,
+                attn_mask=attn_mask,
+                dropout_p=0.0,
+                is_causal=attn_mask is None,
+            )
+            y = y.transpose(1, 2).contiguous().view(B, T, -1)
         y = self.c_proj(y)
         return y
 
@@ -175,10 +341,10 @@ class GPT(nn.Module):
         head_dim = self.config.n_embd // self.config.n_head
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.cos, self.sin = cos, sin
-        # Cast embeddings to bf16
-        self.transformer.wte.to(dtype=torch.bfloat16)
-        for ve in self.value_embeds.values():
-            ve.to(dtype=torch.bfloat16)
+        if EMBED_DTYPE != torch.float32:
+            self.transformer.wte.to(dtype=EMBED_DTYPE)
+            for ve in self.value_embeds.values():
+                ve.to(dtype=EMBED_DTYPE)
 
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=10000, device=None):
         if device is None:
@@ -188,7 +354,7 @@ class GPT(nn.Module):
         t = torch.arange(seq_len, dtype=torch.float32, device=device)
         freqs = torch.outer(t, inv_freq)
         cos, sin = freqs.cos(), freqs.sin()
-        cos, sin = cos.bfloat16(), sin.bfloat16()
+        cos, sin = cos.to(dtype=EMBED_DTYPE), sin.to(dtype=EMBED_DTYPE)
         cos, sin = cos[None, :, None, :], sin[None, :, None, :]
         return cos, sin
 
@@ -291,7 +457,7 @@ class GPT(nn.Module):
         return logits
 
 # ---------------------------------------------------------------------------
-# Optimizer (MuonAdamW, single GPU only)
+# Optimizer (MuonAdamW, single process)
 # ---------------------------------------------------------------------------
 
 polar_express_coeffs = [
@@ -456,15 +622,37 @@ DEVICE_BATCH_SIZE = 128  # per-device batch size (reduce if OOM)
 
 t_start = time.time()
 torch.manual_seed(42)
-torch.cuda.manual_seed(42)
 torch.set_float32_matmul_precision("high")
-device = torch.device("cuda")
-autocast_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+device, cuda_devices = _select_runtime_device()
+device_indices = [idx for idx, _, _ in cuda_devices]
+device_capabilities = [capability for _, _, capability in cuda_devices]
+primary_device_index = device_indices[0] if device_indices else None
+num_devices = len(device_indices) if device.type == "cuda" else 1
+if device.type == "cuda":
+    torch.cuda.set_device(primary_device_index)
+    torch.cuda.manual_seed(42)
+    EMBED_DTYPE = torch.bfloat16
+    fa3 = _configure_flash_attention(device_capabilities)
+
+    def autocast_context():
+        return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+else:
+    EMBED_DTYPE = torch.float32
+    fa3 = None
+
+    def autocast_context():
+        return nullcontext()
+
 H100_BF16_PEAK_FLOPS = 989.5e12
+peak_device_flops = H100_BF16_PEAK_FLOPS * num_devices if device.type == "cuda" else None
 
 tokenizer = Tokenizer.from_directory()
 vocab_size = tokenizer.get_vocab_size()
 print(f"Vocab size: {vocab_size:,}")
+if cuda_devices:
+    print(f"Using devices: {_format_device_info(cuda_devices)}")
+else:
+    print("Using device: CPU")
 
 def build_model_config(depth):
     base_dim = depth * ASPECT_RATIO
@@ -492,7 +680,8 @@ num_params = param_counts['total']
 num_flops_per_token = model.estimate_flops()
 print(f"Estimated FLOPs per token: {num_flops_per_token:e}")
 
-tokens_per_fwdbwd = DEVICE_BATCH_SIZE * MAX_SEQ_LEN
+global_device_batch_size = DEVICE_BATCH_SIZE * num_devices
+tokens_per_fwdbwd = global_device_batch_size * MAX_SEQ_LEN
 assert TOTAL_BATCH_SIZE % tokens_per_fwdbwd == 0
 grad_accum_steps = TOTAL_BATCH_SIZE // tokens_per_fwdbwd
 
@@ -505,12 +694,18 @@ optimizer = model.setup_optimizer(
     weight_decay=WEIGHT_DECAY,
 )
 
-model = torch.compile(model, dynamic=False)
+if num_devices == 1:
+    if device.type == "cuda":
+        model = torch.compile(model, dynamic=False)
+else:
+    model = nn.DataParallel(model, device_ids=device_indices, output_device=primary_device_index)
 
-train_loader = make_dataloader(tokenizer, DEVICE_BATCH_SIZE, MAX_SEQ_LEN, "train")
+train_loader = _make_runtime_dataloader(tokenizer, global_device_batch_size, MAX_SEQ_LEN, "train", device)
 x, y, epoch = next(train_loader)  # prefetch first batch
 
 print(f"Time budget: {TIME_BUDGET}s")
+print(f"Per-device batch size: {DEVICE_BATCH_SIZE}")
+print(f"Global batch size: {global_device_batch_size}")
 print(f"Gradient accumulation steps: {grad_accum_steps}")
 
 # Schedules (all based on progress = training_time / TIME_BUDGET)
@@ -541,11 +736,13 @@ total_training_time = 0
 step = 0
 
 while True:
-    torch.cuda.synchronize()
+    _synchronize_cuda(device_indices)
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
-        with autocast_ctx:
+        with autocast_context():
             loss = model(x, y)
+        if loss.ndim != 0:
+            loss = loss.mean()
         train_loss = loss.detach()
         loss = loss / grad_accum_steps
         loss.backward()
@@ -571,7 +768,7 @@ while True:
         print("FAIL")
         exit(1)
 
-    torch.cuda.synchronize()
+    _synchronize_cuda(device_indices)
     t1 = time.time()
     dt = t1 - t0
 
@@ -584,7 +781,7 @@ while True:
     debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1))
     pct_done = 100 * progress
     tok_per_sec = int(TOTAL_BATCH_SIZE / dt)
-    mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE / dt / H100_BF16_PEAK_FLOPS
+    mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE / dt / peak_device_flops if peak_device_flops else 0.0
     remaining = max(0, TIME_BUDGET - total_training_time)
 
     print(f"\rstep {step:05d} ({pct_done:.1f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt*1000:.0f}ms | tok/sec: {tok_per_sec:,} | mfu: {mfu:.1f}% | epoch: {epoch} | remaining: {remaining:.0f}s    ", end="", flush=True)
@@ -609,14 +806,20 @@ total_tokens = step * TOTAL_BATCH_SIZE
 
 # Final eval
 model.eval()
-with autocast_ctx:
-    val_bpb = evaluate_bpb(model, tokenizer, DEVICE_BATCH_SIZE)
+with autocast_context():
+    val_bpb = _evaluate_runtime_bpb(model, tokenizer, global_device_batch_size, device)
 
 # Final summary
 t_end = time.time()
 startup_time = t_start_training - t_start
-steady_state_mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE * (step - 10) / total_training_time / H100_BF16_PEAK_FLOPS if total_training_time > 0 else 0
-peak_vram_mb = torch.cuda.max_memory_allocated() / 1024 / 1024
+steady_state_mfu = (
+    100 * num_flops_per_token * TOTAL_BATCH_SIZE * (step - 10) / total_training_time / peak_device_flops
+    if total_training_time > 0 and peak_device_flops else 0.0
+)
+peak_vram_mb = (
+    max(torch.cuda.max_memory_allocated(idx) for idx in device_indices) / 1024 / 1024
+    if device_indices else 0.0
+)
 
 print("---")
 print(f"val_bpb:          {val_bpb:.6f}")
